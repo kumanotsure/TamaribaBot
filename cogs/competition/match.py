@@ -1,0 +1,1113 @@
+import asyncio
+import random
+import re
+import sqlite3
+import discord
+from discord.ext import commands
+from database.database import DB_PATH, search_songs
+from cogs.competition.rating import calc_match_points_gains, add_player_points
+
+AUTO_CLOSE_SECONDS = 600
+
+
+def parse_base_level(lvl) -> int:
+    m = re.match(r"^(\d+)", str(lvl).strip().replace("＋", "+"))
+    return int(m.group(1)) if m else int(lvl)
+
+
+def parse_optional_non_negative_int(raw_val: str | None) -> int:
+    s = (raw_val or "").strip().replace("０", "0").replace("１", "1").replace("２", "2") \
+        .replace("３", "3").replace("４", "4").replace("５", "5").replace("６", "6") \
+        .replace("７", "7").replace("８", "8").replace("９", "9")
+    if s == "":
+        return 0
+    val = int(s)
+    if val < 0:
+        raise ValueError("Negative not allowed")
+    return val
+
+
+def _ensure_config_table():
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS survivor_config (
+            key TEXT PRIMARY KEY,
+            value TEXT
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+
+def set_match_result_channel_id(channel_id: int):
+    _ensure_config_table()
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute(
+        "INSERT OR REPLACE INTO survivor_config (key, value) VALUES ('match_result_channel_id', ?)",
+        (str(channel_id),),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_match_result_channel_id() -> int | None:
+    _ensure_config_table()
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("SELECT value FROM survivor_config WHERE key = 'match_result_channel_id'")
+    row = cursor.fetchone()
+    conn.close()
+    return int(row[0]) if row and row[0] else None
+
+
+def collect_unique_match_songs(match: "MatchData") -> list[dict]:
+    """両チームの選曲から重複曲（同名曲）を1曲としてまとめたリストを返す"""
+    unique_songs: list[dict] = []
+    seen_titles: set[str] = set()
+    for song in match.team_a_songs + match.team_b_songs:
+        title = song["title"]
+        if title not in seen_titles:
+            seen_titles.add(title)
+            unique_songs.append(dict(song))
+    return unique_songs
+
+
+async def _safe_edit_message(message: discord.Message | None, **kwargs) -> bool:
+    """メッセージ編集を安全に行い、失敗しても後続処理を止めない"""
+    if message is None:
+        return False
+    try:
+        await message.edit(**kwargs)
+        return True
+    except discord.NotFound:
+        return False
+    except Exception as e:
+        print(f"対抗戦メッセージ更新エラー: {e}")
+        return False
+
+
+def cancel_match_thread_close(match: "MatchData"):
+    if match.close_task and not match.close_task.done():
+        match.close_task.cancel()
+    match.close_task = None
+
+
+def schedule_match_thread_close(
+    match: "MatchData",
+    thread: discord.Thread | None,
+    delay: int = AUTO_CLOSE_SECONDS,
+):
+    if not isinstance(thread, discord.Thread):
+        return
+    cancel_match_thread_close(match)
+
+    async def close_thread_after_delay(target_thread: discord.Thread):
+        try:
+            await asyncio.sleep(delay)
+            if not target_thread.archived:
+                await target_thread.send("⏱️ 対抗戦の終了から10分が経過したため、スレッドをクローズします。")
+                await target_thread.edit(archived=True, locked=True)
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            print(f"対抗戦スレッドのクローズに失敗しました: {e}")
+        finally:
+            if match.close_task is asyncio.current_task():
+                match.close_task = None
+
+    match.close_task = asyncio.create_task(close_thread_after_delay(thread))
+
+
+class MatchData:
+    def __init__(self, host_id, participants, thread: discord.Thread | None = None):
+        self.host_id = host_id
+        self.participants = participants
+        self.thread = thread
+        self.team_a = []
+        self.team_b = []
+        self.songs_per_team = 3
+        self.ban_count = 1
+        self.min_level = 1
+        self.max_level = 37
+        self.allowed_difficulties = ["EXPERT", "MASTER", "APPEND"]
+        self.handicaps = {}
+
+        self.team_a_songs = []
+        self.team_b_songs = []
+        self.song_select_message = None
+        self.select_lock = asyncio.Lock()
+
+        self.all_songs = []
+        self.banned_songs = []
+        self.team_a_bans = []
+        self.team_b_bans = []
+        self.ban_select_messages = {}
+        self.ban_status_message = None
+
+        self.selected_songs = []
+        self.current_round = 1
+        self.round_scores = {}
+        self.advancing_rounds = set()
+        self.sent_score_panels = set()
+
+        self.temp_user_scores = {}
+        self.score_panel_messages = {}
+        self.score_confirm_messages = {}
+        self.score_confirm_views = {}
+
+        self.finalizing_rounds = set()
+        self.final_score_a = 0
+        self.final_score_b = 0
+        self.started = False
+        self.close_task = None
+
+
+class MatchCog(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
+        self.matches = {}
+
+    @commands.command(name="set_match_result_channel")
+    @commands.has_permissions(administrator=True)
+    async def set_match_result_channel(self, ctx: commands.Context, channel: discord.TextChannel | discord.Thread | None = None):
+        """対抗戦の最終結果送信チャンネルを登録します（例: !set_match_result_channel #結果発表）"""
+        target = channel or ctx.channel
+        set_match_result_channel_id(target.id)
+        await ctx.send(f"✅ 対抗戦の最終結果送信チャンネルを {target.mention} に登録しました。")
+
+
+# ==========================================
+# 1. 選曲フェーズ（チーム単位・リアルタイム表示）
+# ==========================================
+def build_song_select_embed(match: MatchData) -> discord.Embed:
+    team_a_mentions = ", ".join(f"<@{uid}>" for uid in match.team_a)
+    team_b_mentions = ", ".join(f"<@{uid}>" for uid in match.team_b)
+
+    handicap_lines = [
+        f"・<@{uid}>: **+{pts} pt**"
+        for uid, pts in match.handicaps.items()
+        if pts > 0
+    ]
+    handicap_text = "\n".join(handicap_lines) if handicap_lines else "なし"
+
+    count_a = len(match.team_a_songs)
+    count_b = len(match.team_b_songs)
+    target = match.songs_per_team
+
+    unique_songs = collect_unique_match_songs(match)
+    overlap_count = (count_a + count_b) - len(unique_songs)
+    overlap_note = f"（両チーム被り {overlap_count}曲 を1曲として集計：合計 **{len(unique_songs)}曲**）" if overlap_count > 0 else f"（合計 **{len(unique_songs)}曲**）"
+
+    status_a = "✅ 完了" if count_a >= target else "⏳ 選曲中"
+    status_b = "✅ 完了" if count_b >= target else "⏳ 選曲中"
+
+    embed = discord.Embed(
+        title="⚔️ 対抗戦のルール＆チームが決定しました！",
+        description="各チームのメンバーは下の **🎵 曲選択** ボタンから、チーム枠分の曲を登録してください！",
+        color=discord.Color.green(),
+    )
+    embed.add_field(name=f"🔴 TEAM A ({len(match.team_a)}人)", value=team_a_mentions, inline=False)
+    embed.add_field(name=f"🔵 TEAM B ({len(match.team_b)}人)", value=team_b_mentions, inline=False)
+    embed.add_field(
+        name="⚙️ 設定ルール",
+        value=(
+            f"🎵 チームごとの選曲数: **{target}曲**\n"
+            f"🚫 チームごとのBAN数: **{match.ban_count}曲**\n"
+            f"📊 レベル制限: **LV {match.min_level} 〜 {match.max_level}**\n"
+            f"🎼 対象難易度: **{', '.join(match.allowed_difficulties)}**"
+        ),
+        inline=False,
+    )
+    embed.add_field(name="⚖️ ハンデ設定", value=handicap_text, inline=False)
+    embed.add_field(
+        name="📊 選曲状況（リアルタイム）",
+        value=(
+            f"🔴 TEAM A：**{count_a}/{target}曲選曲済み** ({status_a})\n"
+            f"🔵 TEAM B：**{count_b}/{target}曲選曲済み** ({status_b})\n"
+            f"🎶 候補曲数：{overlap_note}"
+        ),
+        inline=False,
+    )
+    return embed
+
+
+class ChooseSongPhaseView(discord.ui.View):
+    def __init__(self, match: MatchData):
+        super().__init__(timeout=None)
+        self.match = match
+
+    @discord.ui.button(label="🎵 曲選択", style=discord.ButtonStyle.primary, emoji="📝")
+    async def choose_song_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        uid = interaction.user.id
+        if uid not in self.match.participants:
+            await interaction.response.send_message("⚠️ 対抗戦の参加者ではありません。", ephemeral=True)
+            return
+        if not self.match.started:
+            await interaction.response.send_message("⚠️ まだチーム・ルール設定が完了していません。", ephemeral=True)
+            return
+        if self.match.all_songs:
+            await interaction.response.send_message("⚠️ すでに両チームの選曲は完了しています。", ephemeral=True)
+            return
+
+        is_team_a = uid in self.match.team_a
+        team_songs = self.match.team_a_songs if is_team_a else self.match.team_b_songs
+        team_name = "TEAM A" if is_team_a else "TEAM B"
+
+        if len(team_songs) >= self.match.songs_per_team:
+            await interaction.response.send_message(
+                f"⚠️ {team_name} の選曲枠（{self.match.songs_per_team}曲）はすでに埋まっています。",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.send_modal(SongSearchModal(self.match))
+
+
+class SongSearchModal(discord.ui.Modal, title="曲検索"):
+    search_query = discord.ui.TextInput(
+        label="検索ワード (曲名の一部など)",
+        placeholder="例: 初音ミク",
+        required=True,
+    )
+
+    def __init__(self, match: MatchData):
+        super().__init__()
+        self.match = match
+
+    async def on_submit(self, interaction: discord.Interaction):
+        rows = await search_songs(self.search_query.value, self.match.min_level, self.match.max_level)
+        options = []
+        for title, diff, level, _ in rows:
+            if diff not in self.match.allowed_difficulties:
+                continue
+            options.append(discord.SelectOption(label=f"【{diff} {level}】{title}"[:100], value=f"{title}|{diff}|{level}"))
+            if len(options) >= 25:
+                break
+
+        if not options:
+            await interaction.response.send_message("⚠️ 条件に一致する曲が見つかりませんでした。", ephemeral=True)
+            return
+
+        await interaction.response.send_message(
+            "🎵 登録したい曲を選択してください：",
+            view=SongSelectView(self.match, options, interaction),
+            ephemeral=True,
+        )
+
+
+class SongSelectView(discord.ui.View):
+    def __init__(self, match: MatchData, options, source_interaction: discord.Interaction):
+        super().__init__(timeout=180)
+        self.match = match
+        self.source_interaction = source_interaction
+        self.select = discord.ui.Select(placeholder="検索結果から曲を選択", options=options)
+        self.select.callback = self.select_callback
+        self.add_item(self.select)
+
+    async def select_callback(self, interaction: discord.Interaction):
+        uid = interaction.user.id
+        if uid not in self.match.participants:
+            await interaction.response.send_message("⚠️ 参加者ではありません。", ephemeral=True)
+            return
+
+        parts = self.select.values[0].split("|")
+        song_name, target_diff, target_level = parts[0], parts[1], str(parts[2]).strip()
+        should_open_ban = False
+
+        async with self.match.select_lock:
+            is_team_a = uid in self.match.team_a
+            team_songs = self.match.team_a_songs if is_team_a else self.match.team_b_songs
+            team_name = "🔴 TEAM A" if is_team_a else "🔵 TEAM B"
+
+            if self.match.all_songs or len(team_songs) >= self.match.songs_per_team:
+                await interaction.response.send_message(
+                    f"⚠️ {team_name} の選曲枠（{self.match.songs_per_team}曲）はすでに埋まっています。",
+                    ephemeral=True,
+                )
+                return
+
+            if any(c["title"] == song_name for c in team_songs):
+                await interaction.response.send_message("⚠️ 自チームですでに同じ曲が登録されています。", ephemeral=True)
+                return
+
+            team_songs.append({
+                "title": song_name,
+                "difficulty": target_diff,
+                "level": target_level,
+                "picked_by": uid,
+            })
+
+            await interaction.response.send_message(
+                f"🎵 {team_name} の選曲として **【{target_diff} {target_level}】{song_name}** を登録しました！\n"
+                f"（{team_name}：{len(team_songs)}/{self.match.songs_per_team}曲選曲済み）",
+                ephemeral=True,
+            )
+
+            try:
+                await self.source_interaction.delete_original_response()
+            except discord.HTTPException:
+                pass
+
+            updated = await _safe_edit_message(
+                self.match.song_select_message,
+                embed=build_song_select_embed(self.match),
+            )
+            if not updated and interaction.channel:
+                self.match.song_select_message = await interaction.channel.send(
+                    embed=build_song_select_embed(self.match),
+                    view=ChooseSongPhaseView(self.match),
+                )
+
+            if (
+                len(self.match.team_a_songs) >= self.match.songs_per_team
+                and len(self.match.team_b_songs) >= self.match.songs_per_team
+                and not self.match.all_songs
+            ):
+                self.match.all_songs = collect_unique_match_songs(self.match)
+                should_open_ban = True
+
+        if should_open_ban and interaction.channel:
+            team_a_display = "\n".join(
+                f"{i + 1}. 【{s['difficulty']} {s['level']}】{s['title']}"
+                for i, s in enumerate(self.match.team_a_songs)
+            )
+            team_b_display = "\n".join(
+                f"{i + 1}. 【{s['difficulty']} {s['level']}】{s['title']}"
+                for i, s in enumerate(self.match.team_b_songs)
+            )
+
+            embed = discord.Embed(
+                title="🎉 両チームの選曲が完了しました！",
+                description=(
+                    f"チームごとの候補曲一覧です（重複曲は1曲としてカウント・候補 **{len(self.match.all_songs)}曲**）。\n"
+                    f"次は相手チームの曲をBANします！下の **🚫 BAN曲選択** ボタンを押してください！（各チーム **{self.match.ban_count}曲**）"
+                ),
+                color=discord.Color.gold(),
+            )
+            embed.add_field(name="🔴 TEAM A の選曲", value=team_a_display or "なし", inline=False)
+            embed.add_field(name="🔵 TEAM B の選曲", value=team_b_display or "なし", inline=False)
+            embed.add_field(name="🚫 BAN選択状況", value=build_ban_selection_status(self.match), inline=False)
+
+            self.match.ban_status_message = await interaction.channel.send(
+                embed=embed,
+                view=BanSongPhaseView(self.match),
+            )
+
+
+# ==========================================
+# 2. BAN曲選択フェーズ
+# ==========================================
+def build_ban_selection_status(match: MatchData) -> str:
+    status_a = "✅ 選択済み" if len(match.team_a_bans) >= match.ban_count else "⏳ 未選択"
+    status_b = "✅ 選択済み" if len(match.team_b_bans) >= match.ban_count else "⏳ 未選択"
+    return f"🔴 TEAM A：**{status_a}**\n🔵 TEAM B：**{status_b}**"
+
+
+class BanSongPhaseView(discord.ui.View):
+    def __init__(self, match: MatchData):
+        super().__init__(timeout=None)
+        self.match = match
+
+    @discord.ui.button(label="🚫 BAN曲選択", style=discord.ButtonStyle.danger, emoji="❌")
+    async def ban_song_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        uid = interaction.user.id
+        if uid not in self.match.participants:
+            await interaction.response.send_message("⚠️ 対抗戦の参加者ではありません。", ephemeral=True)
+            return
+        if not self.match.all_songs or self.match.selected_songs:
+            await interaction.response.send_message("⚠️ BANフェーズ外です。", ephemeral=True)
+            return
+
+        is_team_a = uid in self.match.team_a
+        current_bans = self.match.team_a_bans if is_team_a else self.match.team_b_bans
+        remaining = self.match.ban_count - len(current_bans)
+        if remaining <= 0:
+            await interaction.response.send_message("⚠️ 自チームのBAN枠はすでに埋まっています。", ephemeral=True)
+            return
+
+        await interaction.response.send_message(
+            f"🚫 BANする相手の曲を選択してください（残り **{remaining}曲**）：",
+            view=BanSongSelectView(self.match, uid, remaining),
+            ephemeral=True,
+        )
+
+
+class BanSongSelectView(discord.ui.View):
+    def __init__(self, match: MatchData, user_id: int, remaining_ban_slots: int):
+        super().__init__(timeout=180)
+        self.match = match
+        opponent_songs = match.team_b_songs if user_id in match.team_a else match.team_a_songs
+        options = []
+        for s in opponent_songs:
+            val = f"{s['title']}|{s['difficulty']}|{s['level']}"
+            if not any(o.value == val for o in options):
+                prefix = "❌【BAN済み】 " if s["title"] in match.banned_songs else ""
+                options.append(discord.SelectOption(label=f"{prefix}【{s['difficulty']} {s['level']}】{s['title']}"[:100], value=val))
+            if len(options) >= 25:
+                break
+
+        if options:
+            max_select = min(remaining_ban_slots, len(options))
+            self.select = discord.ui.Select(
+                placeholder=f"BANする相手の曲を選択（最大 {max_select}曲）",
+                min_values=1,
+                max_values=max_select,
+                options=options,
+            )
+            self.select.callback = self.select_callback
+            self.add_item(self.select)
+
+    async def select_callback(self, interaction: discord.Interaction):
+        match = self.match
+        is_team_a = interaction.user.id in match.team_a
+        team_bans = match.team_a_bans if is_team_a else match.team_b_bans
+        team_name = "TEAM A" if is_team_a else "TEAM B"
+
+        newly = []
+        for val in self.select.values:
+            if len(team_bans) >= match.ban_count:
+                break
+            name = val.split("|")[0]
+            if name not in match.banned_songs:
+                team_bans.append(name)
+                match.banned_songs.append(name)
+                newly.append(name)
+
+        if not newly:
+            await interaction.response.send_message(
+                f"⚠️ すでにBANされているか、{team_name}のBAN枠（{match.ban_count}曲）が埋まっています。",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.send_message(
+            f"🚫 相手チームの {', '.join(f'**{n}**' for n in newly)} をBANしました！",
+            ephemeral=True,
+        )
+
+        if match.ban_status_message:
+            try:
+                emb = match.ban_status_message.embeds[0]
+                emb.set_field_at(2, name="🚫 BAN選択状況", value=build_ban_selection_status(match), inline=False)
+                await _safe_edit_message(match.ban_status_message, embed=emb)
+            except Exception:
+                pass
+
+        if len(match.team_a_bans) == match.ban_count and len(match.team_b_bans) == match.ban_count and not match.selected_songs:
+            unique_pool = collect_unique_match_songs(match)
+            remaining_songs = [s for s in unique_pool if s["title"] not in match.banned_songs]
+            random.shuffle(remaining_songs)
+            selected = remaining_songs[:5]
+
+            if len(selected) < 5:
+                needed = 5 - len(selected)
+                db_rows = await search_songs("", match.min_level, match.max_level)
+                valid_db_songs = []
+                for t, d, l, _ in db_rows:
+                    if d in match.allowed_difficulties and t not in match.banned_songs:
+                        if not any(s["title"] == t for s in selected):
+                            valid_db_songs.append({"title": t, "difficulty": d, "level": l})
+                random.shuffle(valid_db_songs)
+                for _ in range(needed):
+                    if valid_db_songs:
+                        selected.append(valid_db_songs.pop(0))
+
+            match.selected_songs = selected
+            match.current_round = 1
+            order_text = "\n".join(
+                f"**第 {i + 1} 曲**: 🎵 【{s['difficulty']} {s['level']}】{s['title']}"
+                for i, s in enumerate(selected)
+            )
+            await interaction.channel.send(
+                f"✨ **すべてのBANが完了しました！**\n\n🎲 **プレイする曲と順番が決定しました！**\n\n{order_text}"
+            )
+            await send_score_input_panel(interaction.channel, match, 1)
+
+
+# ==========================================
+# 3. リザルト入力（「AP」「FC」「その他」）
+# ==========================================
+def build_score_input_panel_embed(match: MatchData, round_idx: int) -> discord.Embed:
+    song_info = match.selected_songs[round_idx - 1]
+    round_inputs = match.temp_user_scores.get(round_idx, {})
+    a_lines = [f"<@{uid}>: {'✅ **入力済み**' if uid in round_inputs else '⏳ **未入力**'}" for uid in match.team_a]
+    b_lines = [f"<@{uid}>: {'✅ **入力済み**' if uid in round_inputs else '⏳ **未入力**'}" for uid in match.team_b]
+
+    embed = discord.Embed(
+        title=f"📊 第 {round_idx} 曲目 リザルト入力",
+        description=(
+            f"課題曲: 🎵 **【{song_info['difficulty']} {song_info['level']}】{song_info['title']}**\n"
+            "各自「📝 リザルトを入力する」からAP / FC / その他を選択して送信してください。"
+        ),
+        color=discord.Color.blue(),
+    )
+    embed.add_field(name="🔴 TEAM A 入力状況", value="\n".join(a_lines) or "なし", inline=True)
+    embed.add_field(name="🔵 TEAM B 入力状況", value="\n".join(b_lines) or "なし", inline=True)
+    return embed
+
+
+async def send_score_input_panel(channel: discord.abc.Messageable, match: MatchData, round_idx: int):
+    if round_idx in match.sent_score_panels:
+        return
+    match.sent_score_panels.add(round_idx)
+    try:
+        match.temp_user_scores.setdefault(round_idx, {})
+        msg = await channel.send(
+            embed=build_score_input_panel_embed(match, round_idx),
+            view=IndividualScoreInputView(match, round_idx),
+        )
+        match.score_panel_messages[round_idx] = msg
+    except Exception:
+        match.sent_score_panels.discard(round_idx)
+        raise
+
+
+class MatchOtherDetailModal(discord.ui.Modal, title="その他（Good以下）詳細入力"):
+    great_input = discord.ui.TextInput(label="Great (任意・空欄は0)", required=False, max_length=6)
+    good_input = discord.ui.TextInput(label="Good (任意・空欄は0)", required=False, max_length=6)
+    bad_input = discord.ui.TextInput(label="Bad (任意・空欄は0)", required=False, max_length=6)
+    miss_input = discord.ui.TextInput(label="Miss (任意・空欄は0)", required=False, max_length=6)
+
+    def __init__(self, match: MatchData, round_idx: int, target_uid: int, target_name: str):
+        super().__init__()
+        self.match = match
+        self.round_idx = round_idx
+        self.target_uid = target_uid
+        self.target_name = target_name
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            g = parse_optional_non_negative_int(self.great_input.value)
+            gd = parse_optional_non_negative_int(self.good_input.value)
+            b = parse_optional_non_negative_int(self.bad_input.value)
+            m = parse_optional_non_negative_int(self.miss_input.value)
+        except ValueError:
+            await interaction.response.send_message("⚠️ 0以上の整数を入力してください。", ephemeral=True)
+            return
+        await save_match_user_result(interaction, self.match, self.round_idx, self.target_uid, self.target_name, g, gd, b, m)
+
+
+class MatchFcGreatModal(discord.ui.Modal, title="FC リザルト入力"):
+    great_input = discord.ui.TextInput(label="Great数 (任意・空欄は0)", required=False, max_length=6)
+
+    def __init__(self, match: MatchData, round_idx: int, target_uid: int, target_name: str):
+        super().__init__()
+        self.match = match
+        self.round_idx = round_idx
+        self.target_uid = target_uid
+        self.target_name = target_name
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            g = parse_optional_non_negative_int(self.great_input.value)
+        except ValueError:
+            await interaction.response.send_message("⚠️ 0以上の整数を入力してください。", ephemeral=True)
+            return
+        await save_match_user_result(interaction, self.match, self.round_idx, self.target_uid, self.target_name, g, 0, 0, 0)
+
+
+class MatchClearTypeView(discord.ui.View):
+    def __init__(self, match: MatchData, round_idx: int, target_uid: int, target_name: str):
+        super().__init__(timeout=180)
+        self.match = match
+        self.round_idx = round_idx
+        self.target_uid = target_uid
+        self.target_name = target_name
+
+    @discord.ui.button(label="AP", style=discord.ButtonStyle.success)
+    async def ap_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await save_match_user_result(interaction, self.match, self.round_idx, self.target_uid, self.target_name, 0, 0, 0, 0)
+
+    @discord.ui.button(label="FC", style=discord.ButtonStyle.primary)
+    async def fc_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(MatchFcGreatModal(self.match, self.round_idx, self.target_uid, self.target_name))
+
+    @discord.ui.button(label="その他", style=discord.ButtonStyle.secondary)
+    async def other_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(MatchOtherDetailModal(self.match, self.round_idx, self.target_uid, self.target_name))
+
+
+async def save_match_user_result(
+    interaction: discord.Interaction,
+    match: MatchData,
+    round_idx: int,
+    target_uid: int,
+    target_name: str,
+    great: int,
+    good: int,
+    bad: int,
+    miss: int,
+):
+    round_inputs = match.temp_user_scores.setdefault(round_idx, {})
+    round_inputs[target_uid] = {"great": great, "good": good, "bad": bad, "miss": miss}
+
+    await interaction.response.send_message(
+        f"✅ **<@{target_uid}> ({target_name}) のリザルトを記録しました！** (G:{great} / Gd:{good} / B:{bad} / M:{miss})",
+        ephemeral=True,
+    )
+
+    panel_msg = match.score_panel_messages.get(round_idx)
+    if panel_msg:
+        await _safe_edit_message(panel_msg, embed=build_score_input_panel_embed(match, round_idx))
+
+    if all(uid in round_inputs for uid in match.participants):
+        guild = interaction.guild
+        member_names = {}
+        for uid in match.participants:
+            m = guild.get_member(uid) if guild else None
+            member_names[uid] = m.display_name if m else f"ID:{uid}"
+        await create_score_result_if_ready(interaction, match, round_idx, match.selected_songs[round_idx - 1], member_names)
+
+
+class ProxyScoreSelectView(discord.ui.View):
+    def __init__(self, match: MatchData, round_idx: int, guild: discord.Guild):
+        super().__init__(timeout=180)
+        self.match = match
+        self.round_idx = round_idx
+        self.member_names = {}
+        options = []
+        for uid in match.participants:
+            m = guild.get_member(uid) if guild else None
+            name = m.display_name if m else f"ID:{uid}"
+            self.member_names[uid] = name
+            options.append(discord.SelectOption(label=name[:100], value=str(uid)))
+        self.select = discord.ui.Select(placeholder="代わりに入力するメンバーを選択", options=options)
+        self.select.callback = self.select_callback
+        self.add_item(self.select)
+
+    async def select_callback(self, interaction: discord.Interaction):
+        uid = int(self.select.values[0])
+        await interaction.response.send_message(
+            f"<@{uid}> のクリア種別を選択してください：",
+            view=MatchClearTypeView(self.match, self.round_idx, uid, self.member_names.get(uid, f"ID:{uid}")),
+            ephemeral=True,
+        )
+
+
+class IndividualScoreInputView(discord.ui.View):
+    def __init__(self, match: MatchData, round_idx: int):
+        super().__init__(timeout=None)
+        self.match = match
+        self.round_idx = round_idx
+
+    @discord.ui.button(label="📝 リザルトを入力する", style=discord.ButtonStyle.primary, emoji="✍️")
+    async def self_input_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        uid = interaction.user.id
+        if uid not in self.match.participants:
+            await interaction.response.send_message("⚠️ 対抗戦の参加者ではありません。", ephemeral=True)
+            return
+        await interaction.response.send_message(
+            "クリア種別を選択してください：",
+            view=MatchClearTypeView(self.match, self.round_idx, uid, interaction.user.display_name),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="🔄 代わりに別の人のリザルトを入力する", style=discord.ButtonStyle.secondary, emoji="👥")
+    async def proxy_input_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id not in self.match.participants:
+            await interaction.response.send_message("⚠️ 対抗戦の参加者ではありません。", ephemeral=True)
+            return
+        await interaction.response.send_message(
+            "代わりに入力するメンバーを選択してください：",
+            view=ProxyScoreSelectView(self.match, self.round_idx, interaction.guild),
+            ephemeral=True,
+        )
+
+
+# ==========================================
+# 4. リザルト集計＆確認・結果発表
+# ==========================================
+async def compute_round_score_data(match: MatchData, round_idx: int, song_info: dict):
+    round_inputs = match.temp_user_scores.get(round_idx, {})
+    rows = await search_songs(song_info["title"], parse_base_level(song_info["level"]), parse_base_level(song_info["level"]))
+    max_combo = 1000
+    for title, difficulty, _, combo in rows:
+        if title == song_info["title"] and difficulty == song_info["difficulty"] and combo and combo > 0:
+            max_combo = combo
+            break
+    max_possible_points = max_combo * 3
+
+    def calc_team(team_ids):
+        res = {}
+        for uid in team_ids:
+            v = round_inputs.get(uid, {"great": 0, "good": 0, "bad": 0, "miss": 0})
+            great, good, bad, miss = v["great"], v["good"], v["bad"], v["miss"]
+            perfect = max(0, max_combo - (great + good + bad + miss))
+            base_pts = (perfect * 3) + (great * 2) + good
+            hd = match.handicaps.get(uid, 0)
+            final_pts = min(max_possible_points, base_pts + hd)
+            res[uid] = {
+                "perfect": perfect,
+                "great": great,
+                "good": good,
+                "bad": bad,
+                "miss": miss,
+                "points": final_pts,
+                "applied_handicap": final_pts - base_pts,
+            }
+        return res
+
+    return {"song": song_info, "team_a_results": calc_team(match.team_a), "team_b_results": calc_team(match.team_b)}
+
+
+def build_round_confirm_embed(match: MatchData, round_idx: int, score_data: dict, member_names: dict, confirmed_users=None) -> discord.Embed:
+    song_info = score_data["song"]
+    confirmed_users = confirmed_users or set()
+    a_lines = [
+        f"・{member_names.get(uid, f'<@{uid}>')}：P:{r['perfect']} / G:{r['great']} / Gd:{r['good']} / B:{r['bad']} / M:{r['miss']} (**{r['points']} pt**)"
+        for uid, r in score_data["team_a_results"].items()
+    ]
+    b_lines = [
+        f"・{member_names.get(uid, f'<@{uid}>')}：P:{r['perfect']} / G:{r['great']} / Gd:{r['good']} / B:{r['bad']} / M:{r['miss']} (**{r['points']} pt**)"
+        for uid, r in score_data["team_b_results"].items()
+    ]
+    conf_names = [member_names.get(pid, f"ID:{pid}") for pid in match.participants if pid in confirmed_users]
+    unconf_names = [member_names.get(pid, f"ID:{pid}") for pid in match.participants if pid not in confirmed_users]
+
+    embed = discord.Embed(
+        title=f"📋 第 {round_idx} 曲目【{song_info['difficulty']} {song_info['level']}】{song_info['title']} のリザルト確認",
+        description="全員のスコア入力が完了しました！問題なければ「✅ 確認完了！」を押してください。",
+        color=discord.Color.gold(),
+    )
+    embed.add_field(name="🔴 TEAM A", value="\n".join(a_lines) or "なし", inline=False)
+    embed.add_field(name="🔵 TEAM B", value="\n".join(b_lines) or "なし", inline=False)
+    embed.add_field(name="✅ 確認済み", value="、".join(conf_names) or "なし", inline=False)
+    embed.add_field(name="⏳ 未確認", value="、".join(unconf_names) or "なし", inline=False)
+    return embed
+
+
+async def create_score_result_if_ready(interaction: discord.Interaction, match: MatchData, round_idx: int, song_info: dict, member_names: dict):
+    round_inputs = match.temp_user_scores.get(round_idx, {})
+    if not all(uid in round_inputs for uid in match.participants):
+        return
+    if round_idx in match.finalizing_rounds or round_idx in match.round_scores or round_idx in match.score_confirm_messages:
+        return
+    match.finalizing_rounds.add(round_idx)
+    try:
+        score_data = await compute_round_score_data(match, round_idx, song_info)
+        embed = build_round_confirm_embed(match, round_idx, score_data, member_names)
+        view = ScoreConfirmView(match, round_idx, score_data, member_names)
+        match.score_confirm_views[round_idx] = view
+        match.score_confirm_messages[round_idx] = await interaction.channel.send(embed=embed, view=view)
+    finally:
+        match.finalizing_rounds.discard(round_idx)
+
+
+class ScoreConfirmView(discord.ui.View):
+    def __init__(self, match: MatchData, round_idx: int, score_data: dict, member_names: dict):
+        super().__init__(timeout=None)
+        self.match = match
+        self.round_idx = round_idx
+        self.score_data = score_data
+        self.member_names = member_names
+        self.confirmed_users = set()
+
+    @discord.ui.button(label="確認完了！", style=discord.ButtonStyle.success, emoji="✅", row=0)
+    async def confirm_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        uid = interaction.user.id
+        if uid not in self.match.participants:
+            await interaction.response.send_message("⚠️ 参加者ではありません。", ephemeral=True)
+            return
+        self.confirmed_users.add(uid)
+        conf_names = [self.member_names.get(pid, f"ID:{pid}") for pid in self.match.participants if pid in self.confirmed_users]
+        unconf_names = [self.member_names.get(pid, f"ID:{pid}") for pid in self.match.participants if pid not in self.confirmed_users]
+
+        embed = interaction.message.embeds[0]
+        embed.set_field_at(2, name="✅ 確認済み", value="、".join(conf_names) or "なし", inline=False)
+        embed.set_field_at(3, name="⏳ 未確認", value="、".join(unconf_names) or "なし", inline=False)
+
+        if len(self.confirmed_users) >= len(self.match.participants):
+            for child in self.children:
+                if child.custom_id == "proceed_btn":
+                    child.disabled = False
+                    child.label = "🚀 決定して次へ進む"
+                    child.style = discord.ButtonStyle.primary
+
+        await interaction.response.edit_message(embed=embed, view=self)
+        await interaction.followup.send("✅ 確認を記録しました！", ephemeral=True)
+
+    @discord.ui.button(label="⏳ 全員の確認待ち", style=discord.ButtonStyle.secondary, disabled=True, custom_id="proceed_btn", row=1)
+    async def proceed_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        match = self.match
+        round_idx = self.round_idx
+
+        if round_idx in match.advancing_rounds or round_idx in match.round_scores:
+            if not interaction.response.is_done():
+                await interaction.response.defer()
+            return
+
+        match.advancing_rounds.add(round_idx)
+        try:
+            song_info = match.selected_songs[round_idx - 1]
+            round_data = await compute_round_score_data(match, round_idx, song_info)
+            match.round_scores[round_idx] = round_data
+
+            for item in self.children:
+                item.disabled = True
+            if not interaction.response.is_done():
+                await interaction.response.edit_message(view=self)
+            else:
+                await _safe_edit_message(interaction.message, view=self)
+
+            match.final_score_a = sum(p["points"] for r in match.round_scores.values() for p in r["team_a_results"].values())
+            match.final_score_b = sum(p["points"] for r in match.round_scores.values() for p in r["team_b_results"].values())
+
+            sum_a = sum(p["points"] for p in round_data["team_a_results"].values())
+            sum_b = sum(p["points"] for p in round_data["team_b_results"].values())
+
+            await interaction.channel.send(
+                embed=discord.Embed(
+                    title=f"✅ 第 {round_idx} 曲目のスコアを記録しました！",
+                    description=(
+                        f"🔴 TEAM A: **{sum_a} pt** / 🔵 TEAM B: **{sum_b} pt**\n"
+                        f"累計: 🔴 **{match.final_score_a} pt** / 🔵 **{match.final_score_b} pt**"
+                    ),
+                    color=discord.Color.green(),
+                )
+            )
+
+            if round_idx < len(match.selected_songs):
+                next_round = round_idx + 1
+                match.current_round = next_round
+                await send_score_input_panel(interaction.channel, match, next_round)
+            else:
+                winner = "A" if match.final_score_a > match.final_score_b else ("B" if match.final_score_b > match.final_score_a else "DRAW")
+                winner_text = (
+                    "🎉 **勝利チーム: 🔴 TEAM A ！！** 🎉" if winner == "A"
+                    else ("🎉 **勝利チーム: 🔵 TEAM B ！！** 🎉" if winner == "B" else "🤝 **引き分けです！** 🤝")
+                )
+                color = discord.Color.red() if winner == "A" else (discord.Color.blue() if winner == "B" else discord.Color.gold())
+
+                user_pts: dict[int, int] = {uid: 0 for uid in match.participants}
+                for r in match.round_scores.values():
+                    for uid, p in r["team_a_results"].items():
+                        user_pts[uid] = user_pts.get(uid, 0) + p["points"]
+                    for uid, p in r["team_b_results"].items():
+                        user_pts[uid] = user_pts.get(uid, 0) + p["points"]
+
+                gains = calc_match_points_gains(match.team_a, match.team_b, user_pts, winner)
+                for uid, pts_gain in gains.items():
+                    add_player_points(uid, self.member_names.get(uid, f"ID:{uid}"), pts_gain)
+
+                await interaction.channel.send(
+                    embed=discord.Embed(
+                        title="🏆 すべての対抗戦が終了しました！ 最終結果発表",
+                        description=f"{winner_text}\n\n🔴 TEAM A: **{match.final_score_a} pt** / 🔵 TEAM B: **{match.final_score_b} pt**",
+                        color=color,
+                    )
+                )
+                await send_match_public_result(interaction.client, match, winner_text, color, gains)
+
+                target_thread = match.thread if isinstance(match.thread, discord.Thread) else (
+                    interaction.channel if isinstance(interaction.channel, discord.Thread) else None
+                )
+                if target_thread:
+                    match.thread = target_thread
+                    schedule_match_thread_close(match, target_thread)
+        finally:
+            match.advancing_rounds.discard(round_idx)
+
+
+async def send_match_public_result(bot: commands.Bot, match: MatchData, winner_text: str, color: discord.Color, gains: dict[int, float]):
+    channel_id = get_match_result_channel_id()
+    if not channel_id:
+        return
+    try:
+        target_channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
+    except Exception:
+        return
+    if not target_channel:
+        return
+
+    song_lines = []
+    for r_idx in sorted(match.round_scores.keys()):
+        r_data = match.round_scores[r_idx]
+        s = r_data["song"]
+        round_score_a = sum(p["points"] for p in r_data["team_a_results"].values())
+        round_score_b = sum(p["points"] for p in r_data["team_b_results"].values())
+        song_lines.append(
+            f"**第{r_idx}曲**: 【{s['difficulty']} {s['level']}】{s['title']} — 🔴 **{round_score_a} pt** / 🔵 **{round_score_b} pt**"
+        )
+
+    pts_lines = [f"<@{uid}>: **+{g:.2f} pts**" for uid, g in gains.items()]
+
+    embed = discord.Embed(
+        title="⚔️ プロセカ対抗戦 最終結果",
+        description=f"{winner_text}\n\n🔴 **TEAM A**: **{match.final_score_a} pt**\n🔵 **TEAM B**: **{match.final_score_b} pt**",
+        color=color,
+    )
+    embed.add_field(name="🎵 プレイ楽曲とスコア", value="\n".join(song_lines) or "なし", inline=False)
+    embed.add_field(name="✨ たまり場ポイント獲得", value="\n".join(pts_lines) or "なし", inline=False)
+    await target_channel.send(embed=embed)
+
+
+# ==========================================
+# 5. ハンデ設定＆チーム・ルール設定UI
+# ==========================================
+class HandicapInputModal(discord.ui.Modal):
+    def __init__(self, match: MatchData, target_user_id: int, target_display_name: str):
+        super().__init__(title=f"ハンデ設定: {target_display_name[:20]}")
+        self.match = match
+        self.target_user_id = target_user_id
+        self.target_display_name = target_display_name
+        self.handicap_input = discord.ui.TextInput(
+            label="付与するハンデ点数（0以上の整数）",
+            default=str(match.handicaps.get(target_user_id, 0)),
+            required=True,
+        )
+        self.add_item(self.handicap_input)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            pts = int(self.handicap_input.value.strip())
+            if pts < 0:
+                raise ValueError
+        except ValueError:
+            await interaction.response.send_message("⚠️ 0以上の整数を入力してください。", ephemeral=True)
+            return
+        if pts == 0:
+            self.match.handicaps.pop(self.target_user_id, None)
+        else:
+            self.match.handicaps[self.target_user_id] = pts
+        await interaction.response.send_message(f"⚖️ **{self.target_display_name}** のハンデを **{pts} pt** に設定しました。", ephemeral=True)
+
+
+class HandicapUserSelectView(discord.ui.View):
+    def __init__(self, match: MatchData, participants_members):
+        super().__init__(timeout=180)
+        self.match = match
+        self.member_map = {m.id: m.display_name for m in participants_members}
+        options = [discord.SelectOption(label=m.display_name[:100], value=str(m.id)) for m in participants_members]
+        select = discord.ui.Select(placeholder="ハンデを設定する参加者を選択", options=options)
+
+        async def cb(interaction: discord.Interaction):
+            if interaction.user.id != self.match.host_id:
+                await interaction.response.send_message("⚠️ 主催者しか設定できません。", ephemeral=True)
+                return
+            tid = int(select.values[0])
+            await interaction.response.send_modal(HandicapInputModal(self.match, tid, self.member_map.get(tid, f"ID:{tid}")))
+
+        select.callback = cb
+        self.add_item(select)
+
+
+class MatchSetupModal(discord.ui.Modal, title="対抗戦の環境設定"):
+    songs_input = discord.ui.TextInput(label="チームごとの選曲数", default="3", required=True)
+    ban_input = discord.ui.TextInput(label="チームごとのBAN数", default="1", required=True)
+    min_level_input = discord.ui.TextInput(label="最低レベル (例: 25)", default="25", required=True)
+    max_level_input = discord.ui.TextInput(label="最高レベル (例: 37)", default="37", required=True)
+    difficulties_input = discord.ui.TextInput(label="対象難易度", default="EXPERT,MASTER,APPEND", required=True)
+
+    def __init__(self, match_cog, match_id, team_a_user_ids):
+        super().__init__()
+        self.match_cog = match_cog
+        self.match_id = match_id
+        self.team_a_user_ids = team_a_user_ids
+
+    async def on_submit(self, interaction: discord.Interaction):
+        match = self.match_cog.matches.get(self.match_id)
+        if not match:
+            return
+        cancel_match_thread_close(match)
+        songs_per_team = int(self.songs_input.value)
+        ban_count = int(self.ban_input.value)
+        min_level = parse_base_level(self.min_level_input.value)
+        max_level = parse_base_level(self.max_level_input.value)
+        allowed_diffs = [
+            d.strip().upper()
+            for d in self.difficulties_input.value.split(",")
+            if d.strip().upper() in ["EXPERT", "MASTER", "APPEND"]
+        ] or ["EXPERT", "MASTER", "APPEND"]
+
+        team_a = self.team_a_user_ids
+        team_b = [uid for uid in match.participants if uid not in team_a]
+        if len(team_a) != len(team_b):
+            await interaction.response.send_message("⚠️ チームの人数がアンバランスです。", ephemeral=True)
+            return
+
+        match.team_a = team_a
+        match.team_b = team_b
+        match.songs_per_team = songs_per_team
+        match.ban_count = ban_count
+        match.min_level = min_level
+        match.max_level = max_level
+        match.allowed_difficulties = allowed_diffs
+        match.started = True
+
+        await interaction.response.send_message(embed=build_song_select_embed(match), view=ChooseSongPhaseView(match))
+        match.song_select_message = await interaction.original_response()
+
+
+class TeamSelectView(discord.ui.View):
+    def __init__(self, match_cog, match_id, participants_members):
+        super().__init__(timeout=180)
+        self.match_cog = match_cog
+        self.match_id = match_id
+        team_size = max(1, len(participants_members) // 2)
+        options = [discord.SelectOption(label=m.display_name, value=str(m.id)) for m in participants_members]
+        select = discord.ui.Select(
+            placeholder=f"🔴 TEAM Aのメンバーを選択（{team_size}人）",
+            min_values=team_size,
+            max_values=team_size,
+            options=options,
+        )
+
+        async def cb(interaction: discord.Interaction):
+            match = self.match_cog.matches.get(self.match_id)
+            if match and interaction.user.id != match.host_id:
+                await interaction.response.send_message("⚠️ 主催者しか設定できません。", ephemeral=True)
+                return
+            await interaction.response.send_modal(MatchSetupModal(self.match_cog, self.match_id, [int(x) for x in select.values]))
+
+        select.callback = cb
+        self.add_item(select)
+
+
+class MatchControlView(discord.ui.View):
+    def __init__(self, match_cog, match_id):
+        super().__init__(timeout=None)
+        self.match_cog = match_cog
+        self.match_id = match_id
+
+    @discord.ui.button(label="⚙️ 対抗戦のチーム・ルール設定を開く", style=discord.ButtonStyle.primary, emoji="🛠️", row=0)
+    async def open_setup_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True)
+        match = self.match_cog.matches.get(self.match_id)
+        if not match or interaction.user.id != match.host_id:
+            await interaction.followup.send("⚠️ 権限がありません。", ephemeral=True)
+            return
+        cancel_match_thread_close(match)
+        members = []
+        for uid in match.participants:
+            m = interaction.guild.get_member(uid) or await interaction.guild.fetch_member(uid)
+            if m:
+                members.append(m)
+        await interaction.followup.send(
+            "👥 **TEAM A** のメンバーを選択してください。",
+            view=TeamSelectView(self.match_cog, self.match_id, members),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="⚖️ ハンデ設定", style=discord.ButtonStyle.secondary, emoji="⚖️", row=0)
+    async def open_handicap_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True)
+        match = self.match_cog.matches.get(self.match_id)
+        if not match or interaction.user.id != match.host_id:
+            await interaction.followup.send("⚠️ 権限がありません。", ephemeral=True)
+            return
+        members = []
+        for uid in match.participants:
+            m = interaction.guild.get_member(uid) or await interaction.guild.fetch_member(uid)
+            if m:
+                members.append(m)
+        await interaction.followup.send(
+            "⚖️ ハンデを設定する参加者を選択してください。",
+            view=HandicapUserSelectView(match, members),
+            ephemeral=True,
+        )
+
+
+async def setup(bot):
+    await bot.add_cog(MatchCog(bot))
