@@ -4,6 +4,7 @@ import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
 import discord
+from discord import app_commands
 from discord.ext import commands
 from database.database import DB_PATH
 from cogs.competition.rating import add_player_points, update_points_ranking_board
@@ -608,23 +609,28 @@ class SpiralCog(commands.Cog):
     async def on_ready(self):
         self.bot.add_view(SpiralJoinPanelView())
 
-    @commands.command(name="setup_spiral")
-    @commands.has_permissions(administrator=True)
-    async def setup_spiral(self, ctx: commands.Context):
+    @app_commands.command(name="溜場螺旋パネル設置", description="溜場螺旋の参加パネルを設置します")
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.guild_only()
+    async def setup_spiral(self, interaction: discord.Interaction):
         embed = discord.Embed(
             title="🌀 新コンテンツ「溜場螺旋」",
             description=f"下のボタンからプライベートスレッドを作成し、メンバーをメンションして開始してください！（全{MAX_SPIRAL_ROUNDS}曲 / MASTER限定）",
             color=discord.Color.purple(),
         )
-        await ctx.send(embed=embed, view=SpiralJoinPanelView())
-        await ctx.message.delete()
+        await interaction.response.send_message(embed=embed, view=SpiralJoinPanelView())
 
-    @commands.command(name="set_spiral_result_channel")
-    @commands.has_permissions(administrator=True)
-    async def set_spiral_result_channel_cmd(self, ctx: commands.Context, channel: discord.TextChannel | discord.Thread | None = None):
-        target = channel or ctx.channel
+    @app_commands.command(name="溜場螺旋結果チャンネル設定", description="溜場螺旋の結果送信チャンネルを登録します")
+    @app_commands.describe(チャンネル="結果を送信するチャンネル（省略時はこのチャンネル）")
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.guild_only()
+    async def set_spiral_result_channel_cmd(self, interaction: discord.Interaction, チャンネル: discord.TextChannel | discord.Thread | None = None):
+        target = チャンネル or interaction.channel
         set_spiral_result_channel_id(target.id)
-        await ctx.send(f"✅ 溜場螺旋の結果送信チャンネルを {target.mention} に登録しました。")
+        await interaction.response.send_message(
+            f"✅ 溜場螺旋の結果送信チャンネルを {target.mention} に登録しました。",
+            ephemeral=True,
+        )
 
 
 async def setup(bot: commands.Bot):
