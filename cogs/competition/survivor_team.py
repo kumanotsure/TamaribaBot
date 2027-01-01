@@ -740,6 +740,7 @@ class SurvivorTeamCog(commands.Cog):
 
     @app_commands.command(name="みんなでタマリバー設置", description="みんなでタマリバーの開始パネルを設置します")
     @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
     @app_commands.guild_only()
     async def setup_team_survivor(self, interaction: discord.Interaction):
         embed = discord.Embed(
