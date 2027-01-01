@@ -266,6 +266,7 @@ class RatingCog(commands.Cog):
 
     @app_commands.command(name="ポイント確認パネル設置", description="たまり場ポイント確認パネルを設置します")
     @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
     @app_commands.guild_only()
     async def setup_points_check(self, interaction: discord.Interaction):
         embed = discord.Embed(
@@ -277,6 +278,7 @@ class RatingCog(commands.Cog):
 
     @app_commands.command(name="ポイントランキング設置", description="たまり場ポイントランキング（TOP10）を設置します")
     @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
     @app_commands.guild_only()
     async def setup_points_ranking(self, interaction: discord.Interaction):
         _ensure_points_table()
