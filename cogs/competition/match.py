@@ -173,6 +173,7 @@ class MatchCog(commands.Cog):
     @app_commands.command(name="対抗戦結果チャンネル設定", description="対抗戦の最終結果送信チャンネルを登録します")
     @app_commands.describe(チャンネル="結果を送信するチャンネル（省略時はこのチャンネル）")
     @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
     @app_commands.guild_only()
     async def set_match_result_channel(self, interaction: discord.Interaction, チャンネル: discord.TextChannel | discord.Thread | None = None):
         target = チャンネル or interaction.channel
