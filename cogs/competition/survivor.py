@@ -957,6 +957,7 @@ class SurvivorCog(commands.Cog):
         await ctx.send(f"✅ サバイバーの結果送信チャンネルを {target.mention} に登録しました。")
 
     @commands.command(name="setup_survivor")
+    @commands.has_permissions(administrator=True)
     async def setup_survivor(self, ctx):
         embed = discord.Embed(
             title="🎮 たまり場サバイバーへようこそ！",
@@ -967,6 +968,7 @@ class SurvivorCog(commands.Cog):
         await ctx.message.delete()
 
     @commands.command(name="setup_survivor_ranking")
+    @commands.has_permissions(administrator=True)
     async def setup_survivor_ranking(self, ctx):
         init_survivor_db()
         embed = build_ranking_embed()
