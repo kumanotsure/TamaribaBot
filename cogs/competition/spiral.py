@@ -512,6 +512,10 @@ async def publish_spiral_result(bot: commands.Bot, session: SpiralSession):
 
     schedule_spiral_thread_close(session)
 
+    # 終了したセッションを残し続けない（スレッドクローズはsession参照で動く）
+    if manager.sessions.get(session.thread.id) is session:
+        del manager.sessions[session.thread.id]
+
 
 class SpiralLobbyControlView(discord.ui.View):
     def __init__(self, session: SpiralSession):
