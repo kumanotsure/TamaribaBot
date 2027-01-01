@@ -83,6 +83,37 @@ class CommunityHubBot(commands.Bot):
         logger.info(f"ログイン成功: {self.user}")
         logger.info(f"Bot ID: {self.user.id}")
 
+    async def on_command_error(self, ctx: commands.Context, error: commands.CommandError):
+        """コマンド実行時のエラーを利用者へ短く返し、想定外のものはログに残す"""
+
+        # Cog側で個別のエラーハンドラが処理済みの場合は何もしない
+        if ctx.command is not None and ctx.command.has_error_handler():
+            return
+        if ctx.cog is not None and ctx.cog.has_error_handler():
+            return
+
+        if isinstance(error, commands.CommandNotFound):
+            await ctx.send("⚠️ そのコマンドは存在しません。")
+        elif isinstance(error, commands.MissingPermissions):
+            await ctx.send("⚠️ このコマンドを実行する権限がありません。")
+        elif isinstance(error, commands.BotMissingPermissions):
+            await ctx.send("⚠️ Botに必要な権限が不足しています。サーバー管理者に確認してください。")
+        elif isinstance(error, commands.MissingRequiredArgument):
+            await ctx.send(f"⚠️ 引数が不足しています: `{error.param.name}`")
+        elif isinstance(error, commands.BadArgument):
+            await ctx.send("⚠️ 引数の形式が正しくありません。")
+        elif isinstance(error, commands.NoPrivateMessage):
+            await ctx.send("⚠️ このコマンドはDMでは使えません。")
+        elif isinstance(error, commands.CheckFailure):
+            await ctx.send("⚠️ このコマンドを実行できません。")
+        else:
+            logger.exception(
+                "コマンド実行中にエラーが発生しました: %s",
+                ctx.command.qualified_name if ctx.command else "(不明)",
+                exc_info=error,
+            )
+            await ctx.send("⚠️ コマンドの実行中にエラーが発生しました。")
+
 
 # Botの起動
 def main():
