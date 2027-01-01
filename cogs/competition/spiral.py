@@ -6,6 +6,7 @@ from pathlib import Path
 import discord
 from discord.ext import commands
 from database.database import DB_PATH
+from database.config_store import get_config_value, set_config_value
 from cogs.competition.rating import add_player_points, update_points_ranking_board
 
 # 溜場螺旋の総曲数（6曲で終了）
@@ -23,40 +24,13 @@ RATE_GAIN_BY_COUNT: dict[int, tuple[float, float]] = {
 }
 
 
-def _ensure_spiral_config():
-    Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS survivor_config (
-            key TEXT PRIMARY KEY,
-            value TEXT
-        )
-    """)
-    conn.commit()
-    conn.close()
-
-
 def set_spiral_result_channel_id(channel_id: int):
-    _ensure_spiral_config()
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute(
-        "INSERT OR REPLACE INTO survivor_config (key, value) VALUES ('spiral_result_channel_id', ?)",
-        (str(channel_id),),
-    )
-    conn.commit()
-    conn.close()
+    set_config_value("spiral_result_channel_id", str(channel_id))
 
 
 def get_spiral_result_channel_id() -> int | None:
-    _ensure_spiral_config()
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute("SELECT value FROM survivor_config WHERE key = 'spiral_result_channel_id'")
-    row = cursor.fetchone()
-    conn.close()
-    return int(row[0]) if row and row[0] else None
+    value = get_config_value("spiral_result_channel_id")
+    return int(value) if value else None
 
 
 def calc_spiral_score(difficulty: int, clear_type: str) -> int:
