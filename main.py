@@ -107,10 +107,10 @@ class CommunityHubBot(commands.Bot):
         elif isinstance(error, commands.CheckFailure):
             await ctx.send("⚠️ このコマンドを実行できません。")
         else:
-            logger.exception(
+            logger.error(
                 "コマンド実行中にエラーが発生しました: %s",
                 ctx.command.qualified_name if ctx.command else "(不明)",
-                exc_info=error,
+                exc_info=(type(error), error, error.__traceback__),
             )
             await ctx.send("⚠️ コマンドの実行中にエラーが発生しました。")
 
