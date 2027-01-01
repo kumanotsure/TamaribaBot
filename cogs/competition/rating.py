@@ -3,6 +3,7 @@ from pathlib import Path
 import discord
 from discord.ext import commands
 from database.database import DB_PATH
+from database.config_store import ensure_config_table, get_config_value, set_config_values
 
 SURVIVOR_BASE_VALUES: dict[str, float] = {
     "beginner": 5.0,
@@ -61,14 +62,9 @@ def _ensure_points_table(db_path=DB_PATH):
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS survivor_config (
-            key TEXT PRIMARY KEY,
-            value TEXT
-        )
-    """)
     conn.commit()
     conn.close()
+    ensure_config_table(db_path)
 
 
 def ensure_user_points_registered(user_id: int, user_name: str, db_path=DB_PATH) -> float:
@@ -213,20 +209,15 @@ def build_points_ranking_embed(db_path=DB_PATH) -> discord.Embed:
 
 async def update_points_ranking_board(bot: commands.Bot, db_path=DB_PATH):
     _ensure_points_table(db_path)
-    conn = sqlite3.connect(db_path)
-    cursor = conn.cursor()
-    cursor.execute("SELECT value FROM survivor_config WHERE key = 'points_ranking_channel_id'")
-    ch_row = cursor.fetchone()
-    cursor.execute("SELECT value FROM survivor_config WHERE key = 'points_ranking_message_id'")
-    msg_row = cursor.fetchone()
-    conn.close()
+    channel_id = get_config_value("points_ranking_channel_id", db_path)
+    message_id = get_config_value("points_ranking_message_id", db_path)
 
-    if not ch_row or not msg_row:
+    if not channel_id or not message_id:
         return
 
     try:
-        channel = bot.get_channel(int(ch_row[0])) or await bot.fetch_channel(int(ch_row[0]))
-        message = await channel.fetch_message(int(msg_row[0]))
+        channel = bot.get_channel(int(channel_id)) or await bot.fetch_channel(int(channel_id))
+        message = await channel.fetch_message(int(message_id))
         await message.edit(embed=build_points_ranking_embed(db_path))
     except Exception as e:
         print(f"たまり場ポイントランキングの更新に失敗しました: {e}")
@@ -279,12 +270,10 @@ class RatingCog(commands.Cog):
     async def setup_points_ranking(self, ctx: commands.Context):
         _ensure_points_table()
         msg = await ctx.send(embed=build_points_ranking_embed(), view=PointsRankingPanelView())
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-        cursor.execute("INSERT OR REPLACE INTO survivor_config (key, value) VALUES ('points_ranking_channel_id', ?)", (str(ctx.channel.id),))
-        cursor.execute("INSERT OR REPLACE INTO survivor_config (key, value) VALUES ('points_ranking_message_id', ?)", (str(msg.id),))
-        conn.commit()
-        conn.close()
+        set_config_values({
+            "points_ranking_channel_id": str(ctx.channel.id),
+            "points_ranking_message_id": str(msg.id),
+        })
         await ctx.message.delete()
 
 
