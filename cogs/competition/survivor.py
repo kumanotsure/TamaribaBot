@@ -953,6 +953,7 @@ class SurvivorCog(commands.Cog):
     @app_commands.command(name="サバイバー結果チャンネル設定", description="サバイバー / みんなでタマリバーの結果送信チャンネルを登録します")
     @app_commands.describe(チャンネル="結果を送信するチャンネル（省略時はこのチャンネル）")
     @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
     @app_commands.guild_only()
     async def set_survivor_result_channel(self, interaction: discord.Interaction, チャンネル: discord.TextChannel | discord.Thread | None = None):
         target = チャンネル or interaction.channel
@@ -964,6 +965,7 @@ class SurvivorCog(commands.Cog):
 
     @app_commands.command(name="サバイバーパネル設置", description="たまり場サバイバーの参加パネルを設置します")
     @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
     @app_commands.guild_only()
     async def setup_survivor(self, interaction: discord.Interaction):
         embed = discord.Embed(
@@ -975,6 +977,7 @@ class SurvivorCog(commands.Cog):
 
     @app_commands.command(name="サバイバーランキング設置", description="たまり場サバイバー歴代TOP3ランキングボードを設置します")
     @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
     @app_commands.guild_only()
     async def setup_survivor_ranking(self, interaction: discord.Interaction):
         init_survivor_db()
