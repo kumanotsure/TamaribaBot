@@ -3,6 +3,7 @@ import random
 import re
 import sqlite3
 import discord
+from discord import app_commands
 from discord.ext import commands
 from database.database import DB_PATH, search_songs
 from cogs.competition.rating import calc_match_points_gains, add_player_points
@@ -169,13 +170,18 @@ class MatchCog(commands.Cog):
         self.bot = bot
         self.matches = {}
 
-    @commands.command(name="set_match_result_channel")
-    @commands.has_permissions(administrator=True)
-    async def set_match_result_channel(self, ctx: commands.Context, channel: discord.TextChannel | discord.Thread | None = None):
-        """対抗戦の最終結果送信チャンネルを登録します（例: !set_match_result_channel #結果発表）"""
-        target = channel or ctx.channel
+    @app_commands.command(name="対抗戦結果チャンネル設定", description="対抗戦の最終結果送信チャンネルを登録します")
+    @app_commands.describe(チャンネル="結果を送信するチャンネル（省略時はこのチャンネル）")
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
+    @app_commands.guild_only()
+    async def set_match_result_channel(self, interaction: discord.Interaction, チャンネル: discord.TextChannel | discord.Thread | None = None):
+        target = チャンネル or interaction.channel
         set_match_result_channel_id(target.id)
-        await ctx.send(f"✅ 対抗戦の最終結果送信チャンネルを {target.mention} に登録しました。")
+        await interaction.response.send_message(
+            f"✅ 対抗戦の最終結果送信チャンネルを {target.mention} に登録しました。",
+            ephemeral=True,
+        )
 
 
 # ==========================================

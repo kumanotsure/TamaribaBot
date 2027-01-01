@@ -1,6 +1,7 @@
 import sqlite3
 from pathlib import Path
 import discord
+from discord import app_commands
 from discord.ext import commands
 from database.database import DB_PATH
 
@@ -263,29 +264,32 @@ class RatingCog(commands.Cog):
         self.bot.add_view(PointsCheckPanelView())
         self.bot.add_view(PointsRankingPanelView())
 
-    @commands.command(name="setup_points_check")
-    @commands.has_permissions(administrator=True)
-    async def setup_points_check(self, ctx: commands.Context):
+    @app_commands.command(name="ポイント確認パネル設置", description="たまり場ポイント確認パネルを設置します")
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
+    @app_commands.guild_only()
+    async def setup_points_check(self, interaction: discord.Interaction):
         embed = discord.Embed(
             title="✨ たまり場ポイント確認パネル",
             description="下のボタンを押すと、自分の現在のたまり場ポイントを確認できます。",
             color=discord.Color.blue(),
         )
-        await ctx.send(embed=embed, view=PointsCheckPanelView())
-        await ctx.message.delete()
+        await interaction.response.send_message(embed=embed, view=PointsCheckPanelView())
 
-    @commands.command(name="setup_points_ranking")
-    @commands.has_permissions(administrator=True)
-    async def setup_points_ranking(self, ctx: commands.Context):
+    @app_commands.command(name="ポイントランキング設置", description="たまり場ポイントランキング（TOP10）を設置します")
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
+    @app_commands.guild_only()
+    async def setup_points_ranking(self, interaction: discord.Interaction):
         _ensure_points_table()
-        msg = await ctx.send(embed=build_points_ranking_embed(), view=PointsRankingPanelView())
+        await interaction.response.send_message(embed=build_points_ranking_embed(), view=PointsRankingPanelView())
+        msg = await interaction.original_response()
         conn = sqlite3.connect(DB_PATH)
         cursor = conn.cursor()
-        cursor.execute("INSERT OR REPLACE INTO survivor_config (key, value) VALUES ('points_ranking_channel_id', ?)", (str(ctx.channel.id),))
+        cursor.execute("INSERT OR REPLACE INTO survivor_config (key, value) VALUES ('points_ranking_channel_id', ?)", (str(interaction.channel_id),))
         cursor.execute("INSERT OR REPLACE INTO survivor_config (key, value) VALUES ('points_ranking_message_id', ?)", (str(msg.id),))
         conn.commit()
         conn.close()
-        await ctx.message.delete()
 
 
 async def setup(bot: commands.Bot):

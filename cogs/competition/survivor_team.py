@@ -1,4 +1,5 @@
 import discord
+from discord import app_commands
 from discord.ext import commands
 import random
 import re
@@ -737,16 +738,17 @@ class SurvivorTeamCog(commands.Cog):
     async def on_ready(self):
         self.bot.add_view(TeamSurvivorJoinPanelView(self.bot))
 
-    @commands.command(name="setup_team_survivor")
-    @commands.has_permissions(administrator=True)
-    async def setup_team_survivor(self, ctx: commands.Context):
+    @app_commands.command(name="みんなでタマリバー設置", description="みんなでタマリバーの開始パネルを設置します")
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
+    @app_commands.guild_only()
+    async def setup_team_survivor(self, interaction: discord.Interaction):
         embed = discord.Embed(
             title="⚔️ みんなでタマリバー（団体戦・協力戦）",
             description="下のボタンからプライベートスレッドを作成し、参加者をメンションして開始してください！",
             color=discord.Color.green(),
         )
-        await ctx.send(embed=embed, view=TeamSurvivorJoinPanelView(self.bot))
-        await ctx.message.delete()
+        await interaction.response.send_message(embed=embed, view=TeamSurvivorJoinPanelView(self.bot))
 
 
 class TeamSetupStartView(discord.ui.View):

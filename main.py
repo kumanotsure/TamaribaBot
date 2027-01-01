@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
 
@@ -40,6 +41,35 @@ class CommunityHubBot(commands.Bot):
         )
 
         self.db = Database()
+
+        # スラッシュコマンドのエラーハンドラを登録
+        self.tree.on_error = self.on_app_command_error
+
+    async def on_app_command_error(
+        self,
+        interaction: discord.Interaction,
+        error: app_commands.AppCommandError,
+    ):
+        """スラッシュコマンド実行時のエラーを利用者へ短く返す"""
+
+        if isinstance(error, app_commands.MissingPermissions):
+            message = "⚠️ このコマンドを実行する権限がありません。"
+        elif isinstance(error, app_commands.BotMissingPermissions):
+            message = "⚠️ Botに必要な権限が不足しています。サーバー管理者に確認してください。"
+        elif isinstance(error, app_commands.CheckFailure):
+            message = "⚠️ このコマンドを実行できません。"
+        else:
+            logger.error(
+                "スラッシュコマンド実行中にエラーが発生しました: %s",
+                interaction.command.qualified_name if interaction.command else "(不明)",
+                exc_info=(type(error), error, error.__traceback__),
+            )
+            message = "⚠️ コマンドの実行中にエラーが発生しました。"
+
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
 
     async def setup_hook(self):
         await self.db.initialize()
