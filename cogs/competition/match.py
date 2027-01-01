@@ -5,6 +5,7 @@ import sqlite3
 import discord
 from discord.ext import commands
 from database.database import DB_PATH, search_songs
+from database.config_store import get_config_value, set_config_value
 from cogs.competition.rating import calc_match_points_gains, add_player_points
 
 AUTO_CLOSE_SECONDS = 600
@@ -27,39 +28,13 @@ def parse_optional_non_negative_int(raw_val: str | None) -> int:
     return val
 
 
-def _ensure_config_table():
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS survivor_config (
-            key TEXT PRIMARY KEY,
-            value TEXT
-        )
-    """)
-    conn.commit()
-    conn.close()
-
-
 def set_match_result_channel_id(channel_id: int):
-    _ensure_config_table()
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute(
-        "INSERT OR REPLACE INTO survivor_config (key, value) VALUES ('match_result_channel_id', ?)",
-        (str(channel_id),),
-    )
-    conn.commit()
-    conn.close()
+    set_config_value("match_result_channel_id", str(channel_id))
 
 
 def get_match_result_channel_id() -> int | None:
-    _ensure_config_table()
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute("SELECT value FROM survivor_config WHERE key = 'match_result_channel_id'")
-    row = cursor.fetchone()
-    conn.close()
-    return int(row[0]) if row and row[0] else None
+    value = get_config_value("match_result_channel_id")
+    return int(value) if value else None
 
 
 def collect_unique_match_songs(match: "MatchData") -> list[dict]:
