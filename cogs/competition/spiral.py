@@ -611,6 +611,7 @@ class SpiralCog(commands.Cog):
 
     @app_commands.command(name="溜場螺旋パネル設置", description="溜場螺旋の参加パネルを設置します")
     @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
     @app_commands.guild_only()
     async def setup_spiral(self, interaction: discord.Interaction):
         embed = discord.Embed(
@@ -623,6 +624,7 @@ class SpiralCog(commands.Cog):
     @app_commands.command(name="溜場螺旋結果チャンネル設定", description="溜場螺旋の結果送信チャンネルを登録します")
     @app_commands.describe(チャンネル="結果を送信するチャンネル（省略時はこのチャンネル）")
     @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
     @app_commands.guild_only()
     async def set_spiral_result_channel_cmd(self, interaction: discord.Interaction, チャンネル: discord.TextChannel | discord.Thread | None = None):
         target = チャンネル or interaction.channel
